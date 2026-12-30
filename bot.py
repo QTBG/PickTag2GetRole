@@ -233,6 +233,8 @@ async def on_guild_join(guild: discord.Guild):
 @bot.event
 async def on_guild_remove(guild: discord.Guild):
     """When bot is removed from a server, delete its data"""
+    # Suppression sans condition de présence : le départ est certain, et une
+    # reconfiguration après un retour rapide attend derrière elle sur le verrou.
     monitor = bot.get_cog('TagMonitor')
     if monitor:
         await monitor.delete_guild_data(guild.id)
@@ -241,6 +243,20 @@ async def on_guild_remove(guild: discord.Guild):
             bot.config_cache.pop(guild.id, None)
         await bot.db.delete_guild_config(guild.id)
     logger.info("Removed server data")
+
+async def purge_absent_guild(guild_id: int) -> bool:
+    """Purger un serveur relevé absent ; ne rien toucher s'il est revenu."""
+    monitor = bot.get_cog('TagMonitor')
+    if monitor:
+        return await monitor.delete_absent_guild_data(guild_id)
+    # Garder cache_lock jusqu'à la fin : aucune attente ne sépare le contrôle de
+    # présence de l'entrée dans la file d'écriture de la base.
+    async with bot.cache_lock:
+        if bot.get_guild(guild_id) is not None:
+            return False
+        bot.config_cache.pop(guild_id, None)
+        await bot.db.delete_guild_config(guild_id)
+        return True
 
 @bot.event
 async def on_ready():
@@ -264,18 +280,15 @@ async def on_ready():
     # seulement au premier. C'est sûr : READY liste toujours toutes les guilds,
     # y compris les indisponibles (panne Discord), qui ne sont donc jamais
     # considérées comme orphelines. La privacy policy promet cette suppression.
+    # Le bot peut revenir sur un serveur et y être reconfiguré pendant cette
+    # boucle : ce relevé ne fait que présélectionner, chaque purge revérifie.
     try:
-        present = {g.id for g in bot.guilds}
-        orphans = [gid for gid in await bot.db.get_all_guild_ids() if gid not in present]
-        monitor = bot.get_cog('TagMonitor')
+        stored = await bot.db.get_all_guild_ids()
+        orphans = [gid for gid in stored if bot.get_guild(gid) is None]
+        purged = False
         for gid in orphans:
-            if monitor:
-                await monitor.delete_guild_data(gid)
-            else:
-                async with bot.cache_lock:
-                    bot.config_cache.pop(gid, None)
-                await bot.db.delete_guild_config(gid)
-        if orphans:
+            purged |= await purge_absent_guild(gid)
+        if purged:
             logger.info("Removed stored data for servers that removed the bot while it was offline")
     except Exception:
         logger.error("Stored server reconciliation failed")
