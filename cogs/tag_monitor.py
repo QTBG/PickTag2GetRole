@@ -61,20 +61,39 @@ class TagMonitor(commands.Cog):
         L'appelant écrit la base et rafraîchit config_cache dans ce contexte.
         """
         async with self._get_state_lock(guild_id):
-            self._revisions[guild_id] = self._revisions.get(guild_id, 0) + 1
-            self.member_cache.pop(guild_id, None)
-            self.permission_issues.pop(guild_id, None)
-            self.invalid_tag_guilds.discard(guild_id)
-            # Une mutation persistante peut réussir avant que refresh_cache
-            # échoue. Suspendre d'abord évite d'appliquer l'ancienne config.
-            async with self.bot.cache_lock:
-                self.bot.config_cache.pop(guild_id, None)
+            await self._suspend_monitoring(guild_id)
             yield
+
+    async def _suspend_monitoring(self, guild_id: int):
+        """Appelé sous verrou d'état, avant toute écriture en base."""
+        self._revisions[guild_id] = self._revisions.get(guild_id, 0) + 1
+        self.member_cache.pop(guild_id, None)
+        self.permission_issues.pop(guild_id, None)
+        self.invalid_tag_guilds.discard(guild_id)
+        # Une mutation persistante peut réussir avant que refresh_cache
+        # échoue. Suspendre d'abord évite d'appliquer l'ancienne config.
+        async with self.bot.cache_lock:
+            self.bot.config_cache.pop(guild_id, None)
 
     async def delete_guild_data(self, guild_id: int):
         """Supprimer aussi les statistiques orphelines, sans lire la config."""
         async with self.configuration_change(guild_id):
             await self.bot.db.delete_guild_config(guild_id)
+
+    async def delete_absent_guild_data(self, guild_id: int) -> bool:
+        """Purger un serveur relevé absent, sauf si le bot y est revenu.
+
+        La présence est relue sous le verrou que prennent /config et /toggle :
+        une reconfiguration déjà écrite est conservée, une reconfiguration
+        ultérieure attend la fin de la purge. Un refus ne modifie aucun état,
+        pour ne pas suspendre la surveillance qui vient de reprendre.
+        """
+        async with self._get_state_lock(guild_id):
+            if self.bot.get_guild(guild_id) is not None:
+                return False
+            await self._suspend_monitoring(guild_id)
+            await self.bot.db.delete_guild_config(guild_id)
+            return True
 
     def get_tagged_count(self, guild_id: int) -> Optional[int]:
         members = self.member_cache.get(guild_id)
